@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useRef, useEffect } from 'react'
 import Papa from 'papaparse'
 import * as XLSX from 'xlsx'
 
@@ -29,6 +29,8 @@ function App() {
   const [data, setData] = useState([])
   const [columns, setColumns] = useState([])
   const [columnMapping, setColumnMapping] = useState({}) // { shortcode: columnName }
+  const editorRef = useRef(null)
+  const isEditorInitialized = useRef(false)
   const [labelConfig, setLabelConfig] = useState({
     width: 70,
     height: 35,
@@ -37,10 +39,13 @@ function App() {
     gapX: 5,
     gapY: 5,
     fontSize: 10,
-    template: '{destinatario}\n{direccion}\n{c_postal} {ciudad}\n{provincia}, {pais}',
+    template: '<div>{destinatario}</div><div>{direccion}</div><div>{c_postal} {ciudad}</div><div>{provincia}, {pais}</div>',
     logo: null, // URL del logo (base64)
     logoOpacity: 20, // Transparencia del logo (0-100)
-    logoSize: 60 // Tamaño del logo en % del área de etiqueta
+    logoSize: 60, // Tamaño del logo en % del área de etiqueta
+    logoX: 50, // Posición X del logo (0-100%)
+    logoY: 50, // Posición Y del logo (0-100%)
+    paddingInner: 2, // Padding interior de cada etiqueta en mm
   })
 
   // Parsear archivo
@@ -96,6 +101,99 @@ function App() {
     reader.readAsDataURL(file)
   }
 
+  // Funciones del editor de texto enriquecido
+  const execCommand = (command, value = null) => {
+    document.execCommand(command, false, value)
+    editorRef.current?.focus()
+    // Actualizar template después del comando
+    setTimeout(() => {
+      if (editorRef.current) {
+        setLabelConfig(prev => ({ ...prev, template: editorRef.current.innerHTML }))
+      }
+    }, 0)
+  }
+
+  const updateTemplateFromEditor = () => {
+    if (editorRef.current) {
+      setLabelConfig(prev => ({ ...prev, template: editorRef.current.innerHTML }))
+    }
+  }
+
+  const insertShortcode = (code) => {
+    if (editorRef.current) {
+      editorRef.current.focus()
+      // Guardar selección actual
+      const selection = window.getSelection()
+      const range = selection.getRangeAt(0)
+      
+      // Insertar el texto
+      const textNode = document.createTextNode(code)
+      range.deleteContents()
+      range.insertNode(textNode)
+      
+      // Mover cursor después del shortcode
+      range.setStartAfter(textNode)
+      range.setEndAfter(textNode)
+      selection.removeAllRanges()
+      selection.addRange(range)
+      
+      // Actualizar estado
+      setLabelConfig(prev => ({ ...prev, template: editorRef.current.innerHTML }))
+    }
+  }
+
+  // Inicializar editor solo cuando se monta o cambia de paso
+  useEffect(() => {
+    if (step === 3 && editorRef.current && !isEditorInitialized.current) {
+      editorRef.current.innerHTML = labelConfig.template
+      isEditorInitialized.current = true
+    }
+    if (step !== 3) {
+      isEditorInitialized.current = false
+    }
+  }, [step])
+
+  // Diccionario de palabras clave para auto-mapeo
+  const MAPPING_KEYWORDS = {
+    '{destinatario}': ['destinatario', 'nombre', 'name', 'recipient', 'cliente', 'customer', 'razon_social', 'razonsocial', 'empresa', 'company', 'contacto', 'contact'],
+    '{direccion}': ['direccion', 'dirección', 'address', 'calle', 'street', 'domicilio', 'via', 'avenida', 'avenue', 'addr', 'direccion_envio'],
+    '{c_postal}': ['c_postal', 'cp', 'postal', 'codigo_postal', 'codigopostal', 'zip', 'zipcode', 'postcode', 'cod_postal', 'codpostal'],
+    '{ciudad}': ['ciudad', 'city', 'localidad', 'poblacion', 'población', 'town', 'municipio', 'locality', 'loc'],
+    '{provincia}': ['provincia', 'province', 'estado', 'state', 'region', 'región', 'comunidad', 'county', 'prov'],
+    '{pais}': ['pais', 'país', 'country', 'nacion', 'nation'],
+    '{telefono}': ['telefono', 'teléfono', 'phone', 'tel', 'movil', 'móvil', 'mobile', 'celular', 'cell', 'fono', 'tlf', 'telf'],
+    '{email}': ['email', 'e-mail', 'mail', 'correo', 'correo_electronico'],
+    '{referencia}': ['referencia', 'reference', 'ref', 'pedido', 'order', 'numero_pedido', 'numpedido', 'id', 'codigo', 'code'],
+    '{remitente}': ['remitente', 'sender', 'from', 'origen', 'emisor'],
+  }
+
+  // Auto-mapeo inteligente basado en nombres de columnas
+  const autoMap = () => {
+    const newMapping = {}
+    
+    columns.forEach(column => {
+      const columnLower = column.toLowerCase().replace(/[^a-záéíóúñ]/g, '')
+      
+      for (const [shortcode, keywords] of Object.entries(MAPPING_KEYWORDS)) {
+        // Si ya está mapeado este shortcode, saltar
+        if (newMapping[shortcode]) continue
+        
+        // Buscar coincidencia con palabras clave
+        const match = keywords.some(keyword => {
+          const keywordClean = keyword.replace(/[^a-záéíóúñ]/g, '')
+          return columnLower.includes(keywordClean) || keywordClean.includes(columnLower)
+        })
+        
+        if (match) {
+          newMapping[shortcode] = column
+          break
+        }
+      }
+    })
+    
+    setColumnMapping(prev => ({ ...prev, ...newMapping }))
+  }
+
   // Drag & Drop handlers
   const handleDragOver = (e) => {
     e.preventDefault()
@@ -124,7 +222,7 @@ function App() {
     return { cols: Math.max(1, cols), rows: Math.max(1, rows), total: Math.max(1, cols * rows) }
   }, [labelConfig])
 
-  // Generar contenido de etiqueta reemplazando shortcodes
+  // Generar contenido de etiqueta reemplazando shortcodes (ahora con HTML)
   const generateLabelContent = (row) => {
     let content = labelConfig.template
     
@@ -140,6 +238,12 @@ function App() {
     })
     
     return content
+  }
+
+  // Renderizar contenido de etiqueta como HTML
+  const renderLabelContent = (row) => {
+    const content = generateLabelContent(row)
+    return <div dangerouslySetInnerHTML={{ __html: content }} />
   }
 
   // Agrupar datos en páginas
@@ -222,9 +326,20 @@ function App() {
       
       {/* Mapeo de shortcodes */}
       <div className="bg-white rounded-xl shadow-sm border p-6">
-        <h3 className="font-semibold text-gray-700 mb-4">
-          Asigna cada shortcode a una columna:
-        </h3>
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="font-semibold text-gray-700">
+            Asigna cada shortcode a una columna:
+          </h3>
+          
+          {/* Botón de auto-mapeo */}
+          <button
+            onClick={autoMap}
+            className="flex items-center gap-2 px-4 py-2 rounded-lg transition text-sm font-medium bg-gradient-to-r from-purple-500 to-blue-500 text-white hover:from-purple-600 hover:to-blue-600 shadow-md hover:shadow-lg"
+          >
+            <span>✨</span>
+            <span>Auto-mapear</span>
+          </button>
+        </div>
         
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {AVAILABLE_SHORTCODES.map(({ code, label }) => (
@@ -267,22 +382,23 @@ function App() {
 
   // Renderizar paso 3: Configurar etiqueta
   const renderConfigStep = () => (
-    <div className="max-w-4xl mx-auto">
+    <div className="max-w-7xl mx-auto">
       <h2 className="text-2xl font-bold text-gray-800 mb-6">
         ⚙️ Configurar etiquetas
       </h2>
       
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Configuración de tamaño */}
-        <div className="bg-white rounded-xl shadow-sm border p-6">
-          <h3 className="font-semibold text-gray-700 mb-4">Tamaño de etiqueta</h3>
+      {/* 3 columnas de configuración */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        {/* Columna 1: Configuración de tamaño */}
+        <div className="bg-white rounded-xl shadow-sm border p-4">
+          <h3 className="font-semibold text-gray-700 mb-3">📐 Tamaño y márgenes</h3>
           
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-sm text-gray-600 mb-1">Ancho (mm)</label>
+              <label className="block text-xs text-gray-600 mb-1">Ancho (mm)</label>
               <input
                 type="number"
-                className="w-full border border-gray-300 rounded-lg px-3 py-2"
+                className="w-full border border-gray-300 rounded-lg px-2 py-1.5 text-sm"
                 value={labelConfig.width}
                 onChange={(e) => setLabelConfig({ ...labelConfig, width: Number(e.target.value) })}
                 min="20"
@@ -290,10 +406,10 @@ function App() {
               />
             </div>
             <div>
-              <label className="block text-sm text-gray-600 mb-1">Alto (mm)</label>
+              <label className="block text-xs text-gray-600 mb-1">Alto (mm)</label>
               <input
                 type="number"
-                className="w-full border border-gray-300 rounded-lg px-3 py-2"
+                className="w-full border border-gray-300 rounded-lg px-2 py-1.5 text-sm"
                 value={labelConfig.height}
                 onChange={(e) => setLabelConfig({ ...labelConfig, height: Number(e.target.value) })}
                 min="10"
@@ -301,10 +417,10 @@ function App() {
               />
             </div>
             <div>
-              <label className="block text-sm text-gray-600 mb-1">Margen superior (mm)</label>
+              <label className="block text-xs text-gray-600 mb-1">Margen sup. página (mm)</label>
               <input
                 type="number"
-                className="w-full border border-gray-300 rounded-lg px-3 py-2"
+                className="w-full border border-gray-300 rounded-lg px-2 py-1.5 text-sm"
                 value={labelConfig.marginTop}
                 onChange={(e) => setLabelConfig({ ...labelConfig, marginTop: Number(e.target.value) })}
                 min="0"
@@ -312,10 +428,10 @@ function App() {
               />
             </div>
             <div>
-              <label className="block text-sm text-gray-600 mb-1">Margen izquierdo (mm)</label>
+              <label className="block text-xs text-gray-600 mb-1">Margen izq. página (mm)</label>
               <input
                 type="number"
-                className="w-full border border-gray-300 rounded-lg px-3 py-2"
+                className="w-full border border-gray-300 rounded-lg px-2 py-1.5 text-sm"
                 value={labelConfig.marginLeft}
                 onChange={(e) => setLabelConfig({ ...labelConfig, marginLeft: Number(e.target.value) })}
                 min="0"
@@ -323,10 +439,10 @@ function App() {
               />
             </div>
             <div>
-              <label className="block text-sm text-gray-600 mb-1">Separación horizontal (mm)</label>
+              <label className="block text-xs text-gray-600 mb-1">Separación H (mm)</label>
               <input
                 type="number"
-                className="w-full border border-gray-300 rounded-lg px-3 py-2"
+                className="w-full border border-gray-300 rounded-lg px-2 py-1.5 text-sm"
                 value={labelConfig.gapX}
                 onChange={(e) => setLabelConfig({ ...labelConfig, gapX: Number(e.target.value) })}
                 min="0"
@@ -334,21 +450,32 @@ function App() {
               />
             </div>
             <div>
-              <label className="block text-sm text-gray-600 mb-1">Separación vertical (mm)</label>
+              <label className="block text-xs text-gray-600 mb-1">Separación V (mm)</label>
               <input
                 type="number"
-                className="w-full border border-gray-300 rounded-lg px-3 py-2"
+                className="w-full border border-gray-300 rounded-lg px-2 py-1.5 text-sm"
                 value={labelConfig.gapY}
                 onChange={(e) => setLabelConfig({ ...labelConfig, gapY: Number(e.target.value) })}
                 min="0"
                 max="20"
               />
             </div>
-            <div className="col-span-2">
-              <label className="block text-sm text-gray-600 mb-1">Tamaño de fuente (pt)</label>
+            <div>
+              <label className="block text-xs text-gray-600 mb-1">Padding interior (mm)</label>
               <input
                 type="number"
-                className="w-full border border-gray-300 rounded-lg px-3 py-2"
+                className="w-full border border-gray-300 rounded-lg px-2 py-1.5 text-sm"
+                value={labelConfig.paddingInner}
+                onChange={(e) => setLabelConfig({ ...labelConfig, paddingInner: Number(e.target.value) })}
+                min="0"
+                max="10"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-gray-600 mb-1">Fuente (pt)</label>
+              <input
+                type="number"
+                className="w-full border border-gray-300 rounded-lg px-2 py-1.5 text-sm"
                 value={labelConfig.fontSize}
                 onChange={(e) => setLabelConfig({ ...labelConfig, fontSize: Number(e.target.value) })}
                 min="6"
@@ -357,29 +484,28 @@ function App() {
             </div>
           </div>
           
-          <div className="mt-4 p-3 bg-blue-50 rounded-lg text-sm text-blue-800">
-            <strong>Info:</strong> Caben {labelsPerPage.cols} × {labelsPerPage.rows} = {labelsPerPage.total} etiquetas por hoja A4
+          <div className="mt-3 p-2 bg-blue-50 rounded-lg text-xs text-blue-800">
+            <strong>Info:</strong> {labelsPerPage.cols} × {labelsPerPage.rows} = {labelsPerPage.total} etiquetas/hoja
           </div>
         </div>
         
-        {/* Logo / Marca de agua */}
-        <div className="bg-white rounded-xl shadow-sm border p-6">
-          <h3 className="font-semibold text-gray-700 mb-4">🖼️ Logo / Marca de agua</h3>
+        {/* Columna 2: Logo / Marca de agua */}
+        <div className="bg-white rounded-xl shadow-sm border p-4">
+          <h3 className="font-semibold text-gray-700 mb-3">🖼️ Logo / Marca de agua</h3>
           
-          <div className="space-y-4">
+          <div className="space-y-3">
             {/* Selector de imagen */}
             <div>
-              <label className="block text-sm text-gray-600 mb-2">Imagen del logo</label>
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2">
                 <label className="flex-1 cursor-pointer">
-                  <div className="border-2 border-dashed border-gray-300 rounded-lg p-4 text-center hover:border-blue-400 hover:bg-gray-50 transition">
+                  <div className="border-2 border-dashed border-gray-300 rounded-lg p-3 text-center hover:border-blue-400 hover:bg-gray-50 transition text-sm">
                     {labelConfig.logo ? (
-                      <div className="flex items-center justify-center gap-3">
-                        <img src={labelConfig.logo} alt="Logo" className="h-12 object-contain" />
-                        <span className="text-sm text-gray-600">Logo cargado</span>
+                      <div className="flex items-center justify-center gap-2">
+                        <img src={labelConfig.logo} alt="Logo" className="h-8 object-contain" />
+                        <span className="text-xs text-gray-600">Logo cargado</span>
                       </div>
                     ) : (
-                      <span className="text-gray-500">📷 Haz clic para subir logo</span>
+                      <span className="text-gray-500 text-xs">📷 Clic para subir logo</span>
                     )}
                   </div>
                   <input
@@ -392,20 +518,19 @@ function App() {
                 {labelConfig.logo && (
                   <button
                     onClick={() => setLabelConfig({ ...labelConfig, logo: null })}
-                    className="px-3 py-2 bg-red-100 text-red-600 rounded-lg hover:bg-red-200 transition text-sm"
+                    className="px-2 py-1 bg-red-100 text-red-600 rounded-lg hover:bg-red-200 transition text-xs"
                   >
-                    ✕ Quitar
+                    ✕
                   </button>
                 )}
               </div>
             </div>
             
-            {/* Transparencia */}
             {labelConfig.logo && (
               <>
                 <div>
-                  <label className="block text-sm text-gray-600 mb-2">
-                    Transparencia: {labelConfig.logoOpacity}%
+                  <label className="block text-xs text-gray-600 mb-1">
+                    Opacidad: {labelConfig.logoOpacity}%
                   </label>
                   <input
                     type="range"
@@ -413,17 +538,13 @@ function App() {
                     max="100"
                     value={labelConfig.logoOpacity}
                     onChange={(e) => setLabelConfig({ ...labelConfig, logoOpacity: Number(e.target.value) })}
-                    className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer"
+                    className="w-full h-1.5 bg-gray-200 rounded-lg appearance-none cursor-pointer"
                   />
-                  <div className="flex justify-between text-xs text-gray-400 mt-1">
-                    <span>Más transparente</span>
-                    <span>Más visible</span>
-                  </div>
                 </div>
                 
                 <div>
-                  <label className="block text-sm text-gray-600 mb-2">
-                    Tamaño del logo: {labelConfig.logoSize}%
+                  <label className="block text-xs text-gray-600 mb-1">
+                    Tamaño: {labelConfig.logoSize}%
                   </label>
                   <input
                     type="range"
@@ -431,11 +552,36 @@ function App() {
                     max="100"
                     value={labelConfig.logoSize}
                     onChange={(e) => setLabelConfig({ ...labelConfig, logoSize: Number(e.target.value) })}
-                    className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer"
+                    className="w-full h-1.5 bg-gray-200 rounded-lg appearance-none cursor-pointer"
                   />
-                  <div className="flex justify-between text-xs text-gray-400 mt-1">
-                    <span>Pequeño</span>
-                    <span>Grande</span>
+                </div>
+                
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-xs text-gray-600 mb-1">
+                      Posición X: {labelConfig.logoX}%
+                    </label>
+                    <input
+                      type="range"
+                      min="0"
+                      max="100"
+                      value={labelConfig.logoX}
+                      onChange={(e) => setLabelConfig({ ...labelConfig, logoX: Number(e.target.value) })}
+                      className="w-full h-1.5 bg-gray-200 rounded-lg appearance-none cursor-pointer"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-gray-600 mb-1">
+                      Posición Y: {labelConfig.logoY}%
+                    </label>
+                    <input
+                      type="range"
+                      min="0"
+                      max="100"
+                      value={labelConfig.logoY}
+                      onChange={(e) => setLabelConfig({ ...labelConfig, logoY: Number(e.target.value) })}
+                      className="w-full h-1.5 bg-gray-200 rounded-lg appearance-none cursor-pointer"
+                    />
                   </div>
                 </div>
               </>
@@ -443,61 +589,132 @@ function App() {
           </div>
         </div>
         
-        {/* Plantilla de etiqueta */}
-        <div className="bg-white rounded-xl shadow-sm border p-6">
-          <h3 className="font-semibold text-gray-700 mb-4">Plantilla de etiqueta</h3>
+        {/* Columna 3: Plantilla de etiqueta con editor */}
+        <div className="bg-white rounded-xl shadow-sm border p-4">
+          <h3 className="font-semibold text-gray-700 mb-3">✏️ Plantilla de etiqueta</h3>
           
-          <p className="text-sm text-gray-500 mb-2">
-            Usa los shortcodes para insertar datos. Ejemplo: {'{destinatario}'}
-          </p>
+          {/* Barra de herramientas del editor */}
+          <div className="flex flex-wrap gap-1 mb-2 p-2 bg-gray-100 rounded-lg">
+            <button
+              onClick={() => execCommand('bold')}
+              className="w-8 h-8 flex items-center justify-center bg-white border border-gray-300 rounded hover:bg-gray-200 font-bold text-sm"
+              title="Negrita"
+            >
+              B
+            </button>
+            <button
+              onClick={() => execCommand('italic')}
+              className="w-8 h-8 flex items-center justify-center bg-white border border-gray-300 rounded hover:bg-gray-200 italic text-sm"
+              title="Cursiva"
+            >
+              I
+            </button>
+            <button
+              onClick={() => execCommand('underline')}
+              className="w-8 h-8 flex items-center justify-center bg-white border border-gray-300 rounded hover:bg-gray-200 underline text-sm"
+              title="Subrayado"
+            >
+              U
+            </button>
+            <div className="w-px bg-gray-300 mx-1" />
+            <button
+              onClick={() => execCommand('justifyLeft')}
+              className="w-8 h-8 flex items-center justify-center bg-white border border-gray-300 rounded hover:bg-gray-200 text-xs"
+              title="Alinear izquierda"
+            >
+              ≡←
+            </button>
+            <button
+              onClick={() => execCommand('justifyCenter')}
+              className="w-8 h-8 flex items-center justify-center bg-white border border-gray-300 rounded hover:bg-gray-200 text-xs"
+              title="Centrar"
+            >
+              ≡
+            </button>
+            <button
+              onClick={() => execCommand('justifyRight')}
+              className="w-8 h-8 flex items-center justify-center bg-white border border-gray-300 rounded hover:bg-gray-200 text-xs"
+              title="Alinear derecha"
+            >
+              →≡
+            </button>
+            <button
+              onClick={() => execCommand('justifyFull')}
+              className="w-8 h-8 flex items-center justify-center bg-white border border-gray-300 rounded hover:bg-gray-200 text-xs"
+              title="Justificar"
+            >
+              ⊞
+            </button>
+            <div className="w-px bg-gray-300 mx-1" />
+            <input
+              type="color"
+              onChange={(e) => execCommand('foreColor', e.target.value)}
+              className="w-8 h-8 p-0 border border-gray-300 rounded cursor-pointer"
+              title="Color de texto"
+              defaultValue="#000000"
+            />
+          </div>
           
-          <div className="flex flex-wrap gap-1 mb-3">
+          {/* Shortcodes */}
+          <div className="flex flex-wrap gap-1 mb-2">
             {AVAILABLE_SHORTCODES.map(({ code }) => (
               <button
                 key={code}
-                onClick={() => setLabelConfig({ ...labelConfig, template: labelConfig.template + code })}
-                className="text-xs bg-gray-100 hover:bg-gray-200 text-gray-700 px-2 py-1 rounded transition"
+                onClick={() => insertShortcode(code)}
+                className="text-xs bg-blue-100 hover:bg-blue-200 text-blue-700 px-1.5 py-0.5 rounded transition"
               >
                 {code}
               </button>
             ))}
           </div>
           
-          <textarea
-            className="w-full border border-gray-300 rounded-lg px-3 py-2 h-32 font-mono text-sm"
-            value={labelConfig.template}
-            onChange={(e) => setLabelConfig({ ...labelConfig, template: e.target.value })}
-            placeholder="Escribe tu plantilla aquí..."
+          {/* Editor contenteditable */}
+          <div
+            ref={editorRef}
+            contentEditable
+            suppressContentEditableWarning={true}
+            className="w-full border border-gray-300 rounded-lg px-3 py-2 min-h-[100px] text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 overflow-auto"
+            onBlur={updateTemplateFromEditor}
+            style={{ fontSize: `${labelConfig.fontSize}pt` }}
           />
-          
-          {/* Preview de una etiqueta */}
-          <div className="mt-4">
-            <h4 className="text-sm font-medium text-gray-600 mb-2">Vista previa:</h4>
-            <div
-              className="border-2 border-dashed border-gray-300 rounded p-2 bg-gray-50 overflow-hidden whitespace-pre-wrap relative"
-              style={{
-                width: `${labelConfig.width * MM_TO_PX}px`,
-                height: `${labelConfig.height * MM_TO_PX}px`,
-                fontSize: `${labelConfig.fontSize}pt`,
-                maxWidth: '100%'
-              }}
-            >
-              {/* Logo de fondo */}
-              {labelConfig.logo && (
-                <div
-                  className="absolute inset-0 flex items-center justify-center pointer-events-none"
-                  style={{ opacity: labelConfig.logoOpacity / 100 }}
-                >
-                  <img
-                    src={labelConfig.logo}
-                    alt=""
-                    style={{ width: `${labelConfig.logoSize}%`, height: `${labelConfig.logoSize}%`, objectFit: 'contain' }}
-                  />
-                </div>
-              )}
-              <div className="relative z-10">
-                {data[0] ? generateLabelContent(data[0]) : labelConfig.template}
+        </div>
+      </div>
+      
+      {/* Vista previa debajo de las 3 columnas */}
+      <div className="mt-6 bg-white rounded-xl shadow-sm border p-6">
+        <h3 className="font-semibold text-gray-700 mb-4">👁️ Vista previa de etiqueta</h3>
+        <div className="flex justify-center">
+          <div
+            className="border-2 border-dashed border-gray-300 rounded bg-white overflow-hidden relative"
+            style={{
+              width: `${labelConfig.width * MM_TO_PX}px`,
+              height: `${labelConfig.height * MM_TO_PX}px`,
+              fontSize: `${labelConfig.fontSize}pt`,
+              padding: `${labelConfig.paddingInner * MM_TO_PX}px`,
+            }}
+          >
+            {/* Logo de fondo */}
+            {labelConfig.logo && (
+              <div
+                className="absolute pointer-events-none"
+                style={{
+                  opacity: labelConfig.logoOpacity / 100,
+                  left: `${labelConfig.logoX}%`,
+                  top: `${labelConfig.logoY}%`,
+                  transform: 'translate(-50%, -50%)',
+                  width: `${labelConfig.logoSize}%`,
+                  height: `${labelConfig.logoSize}%`,
+                }}
+              >
+                <img
+                  src={labelConfig.logo}
+                  alt=""
+                  className="w-full h-full object-contain"
+                />
               </div>
+            )}
+            <div className="relative z-10 leading-tight">
+              {data[0] ? renderLabelContent(data[0]) : <div dangerouslySetInnerHTML={{ __html: labelConfig.template }} />}
             </div>
           </div>
         </div>
@@ -573,29 +790,36 @@ function App() {
               {pageData.map((row, labelIndex) => (
                 <div
                   key={labelIndex}
-                  className="border border-gray-300 overflow-hidden bg-white p-2 box-border relative"
+                  className="label-item border border-gray-300 overflow-hidden bg-white box-border relative"
                   style={{
                     width: `${labelConfig.width}mm`,
                     height: `${labelConfig.height}mm`,
                     fontSize: `${labelConfig.fontSize}pt`,
+                    padding: `${labelConfig.paddingInner}mm`,
                   }}
                 >
                   {/* Logo marca de agua */}
                   {labelConfig.logo && (
                     <div
-                      className="absolute inset-0 flex items-center justify-center pointer-events-none"
-                      style={{ opacity: labelConfig.logoOpacity / 100 }}
+                      className="absolute pointer-events-none print-logo"
+                      style={{
+                        opacity: labelConfig.logoOpacity / 100,
+                        left: `${labelConfig.logoX}%`,
+                        top: `${labelConfig.logoY}%`,
+                        transform: 'translate(-50%, -50%)',
+                        width: `${labelConfig.logoSize}%`,
+                        height: `${labelConfig.logoSize}%`,
+                      }}
                     >
                       <img
                         src={labelConfig.logo}
                         alt=""
-                        className="print-logo"
-                        style={{ width: `${labelConfig.logoSize}%`, height: `${labelConfig.logoSize}%`, objectFit: 'contain' }}
+                        className="w-full h-full object-contain"
                       />
                     </div>
                   )}
-                  <div className="whitespace-pre-wrap leading-tight relative z-10">
-                    {generateLabelContent(row)}
+                  <div className="leading-tight relative z-10">
+                    {renderLabelContent(row)}
                   </div>
                 </div>
               ))}
